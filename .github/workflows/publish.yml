@@ -1,0 +1,103 @@
+# Publishes the update waiting on the `next-update` branch as the latest release.
+# To use it: Actions > Publish update > Run workflow.
+name: Publish update
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+concurrency: publish-update
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Get the waiting update
+        uses: actions/checkout@v7
+        with:
+          ref: next-update
+          path: update
+          persist-credentials: false
+
+      - name: Join and check the files
+        id: check
+        run: |
+          fail() { echo "::error::$1"; echo "**Problem:** $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+
+          version=$(cat update/version)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version file is not a plain version number like 1.2.3."
+          setup="Tarkov-Ultimate-Setup-$version.exe"
+          portable="Tarkov-Ultimate-Portable-$version.exe"
+          [[ -s update/notes.md ]] || fail "notes.md is missing or empty."
+
+          mkdir release
+          for file in "$setup" "$portable"; do
+            cat "update/$file".part-* > "release/$file" || fail "The parts of $file are missing. The version file and the files may not match."
+          done
+          cp update/latest.yml release/
+
+          (cd release && sha256sum "$setup" "$portable" latest.yml) | cmp - update/SHA256SUMS \
+            || fail "The checksums do not match, so a file is damaged or incomplete."
+
+          # Every version, file name and hash in latest.yml must match the Setup file.
+          values() { tr -d "\r'\"" < release/latest.yml | sed -nE "s/^[ -]*($1): *//p" | sort -u; }
+          hash=$(openssl dgst -sha512 -binary "release/$setup" | base64 -w0)
+          [[ $(values version) == "$version" ]] || fail "latest.yml is for a different version than $version."
+          [[ $(values 'url|path') == "$setup" ]] || fail "latest.yml does not point to $setup."
+          [[ $(values sha512) == "$hash" ]] || fail "The sha512 in latest.yml does not match $setup."
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "All files for version $version are correct."
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          fail() { echo "::error::$1"; echo "**Problem:** $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          tag="v$VERSION"
+
+          tags=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -qxF "$tag" <<< "$tags"; then
+            fail "A release (or an unfinished draft) for $tag already exists. Nothing was changed."
+          fi
+
+          # If anything below fails, remove our draft so the workflow can be run again.
+          cleanup() {
+            if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+              gh release delete "$tag" --yes
+            fi
+          }
+          trap cleanup ERR
+
+          # Upload to a hidden draft first, so the app never sees a half-finished release.
+          gh release create "$tag" release/* --draft --title "Tarkov Ultimate $VERSION" --notes-file update/notes.md
+
+          expected=$(cd release && stat -c '%n %s' * | sort)
+          uploaded=$(gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded") | "\(.name) \(.size)"' | sort)
+          [[ $uploaded == "$expected" ]] || { cleanup; fail "The uploaded files are incomplete. Run the workflow again."; }
+
+          gh release edit "$tag" --draft=false --latest
+          trap - ERR
+
+          {
+            echo "## Version $VERSION is live"
+            echo "**[Open the release]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag)**"
+            echo
+            echo "In the app, go to Settings and click **Check for updates**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Explain a failure
+        if: failure()
+        run: |
+          {
+            echo "## The update did not finish publishing"
+            echo "Open the step with the red mark to see why. If it is \"Get the waiting update\", no update is waiting on the next-update branch."
+          } >> "$GITHUB_STEP_SUMMARY"
